@@ -1,20 +1,18 @@
 #define _XOPEN_SOURCE 700
 #include "newfs.h"
+#include "bonus.h"
 #include <stdbool.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <time.h>
 
-#define CHECK(expression) do { \
-    int result = (expression); \
-    if (result < 0) return result; \
-} while (0)
-
 enum {
     SECTOR = 512, BLOCK = 1024, MAX_DISK_BLOCKS = 80 * 1024,
     INODE_MAP_BLOCK = 1, DATA_MAP_BLOCK = 2,
     INODE_BLOCKS = 128, MAX_DATA_MAP_BLOCKS = MAX_DISK_BLOCKS / (BLOCK * 8),
-    INODES = 1024, ROOT = 0, DIRECT = 6,
+    INODES = 1024, ROOT = 0, DIRECT = 6, INDIRECT = 8,
+    POINTERS = BLOCK / sizeof(uint32_t), MAX_BLOCKS = DIRECT + INDIRECT * POINTERS,
+    MAX_FILE_SIZE = MAX_BLOCKS * BLOCK,
 };
 
 #define DISK_MAGIC UINT32_C(0x4e465335)
@@ -42,8 +40,8 @@ static struct disk_super disk_layout(unsigned blocks)
 struct disk_inode {
     int64_t atime, mtime, ctime;
     uint32_t size, mode, links, uid, gid, parent;
-    uint32_t direct[DIRECT];
-    uint32_t reserved[14];
+    uint32_t direct[DIRECT], indirect[INDIRECT];
+    uint32_t reserved[6];
 };
 
 struct disk_dentry {
@@ -58,6 +56,7 @@ _Static_assert(sizeof(struct disk_inode) * INODES == INODE_BLOCKS * BLOCK,
 
 union cached_block {
     char bytes[BLOCK];
+    uint32_t pointers[POINTERS];
     struct disk_dentry entries[ENTRIES_PER_BLOCK];
 };
 
@@ -173,21 +172,50 @@ static void data_drop(unsigned pointer)
     fs.data_dirty[pointer - 1] = false;
 }
 
+/* Dense files and directories share the same logical-block translator. */
 static int mapped_block(struct disk_inode *inode, unsigned logical, bool allocate,
                         unsigned *physical)
 {
-    if (logical >= DIRECT)
-        return -ENOSPC;
-    uint32_t *pointer = &inode->direct[logical];
-    if (!*pointer && allocate) {
-        int block = data_alloc();
-        if (block < 0)
-            return block;
-        *pointer = block;
+    if (logical >= MAX_BLOCKS)
+        return -EFBIG;
+    uint32_t *slot;
+    unsigned indirect_index = 0;
+    unsigned table = 0;
+    bool new_table = false;
+    if (logical < DIRECT) {
+        slot = &inode->direct[logical];
+    } else {
+        indirect_index = (logical - DIRECT) / POINTERS;
+        table = inode->indirect[indirect_index];
+        if (!table) {
+            if (!allocate)
+                return -EIO;
+            int result = data_alloc();
+            if (result < 0)
+                return result;
+            table = result;
+            new_table = true;
+        }
+        union cached_block *block;
+        CHECK(data_get(table, &block));
+        slot = &block->pointers[(logical - DIRECT) % POINTERS];
     }
-    if (!*pointer)
+    if (!*slot && allocate) {
+        int result = data_alloc();
+        if (result < 0) {
+            if (new_table)
+                data_drop(table);
+            return result;
+        }
+        *slot = result;
+        if (table) {
+            inode->indirect[indirect_index] = table;
+            fs.data_dirty[table - 1] = true;
+        }
+    }
+    if (!*slot)
         return -EIO;
-    *physical = *pointer;
+    *physical = *slot;
     return 0;
 }
 
@@ -195,7 +223,22 @@ static int release_last_block(struct disk_inode *inode, unsigned logical)
 {
     unsigned physical;
     CHECK(mapped_block(inode, logical, false, &physical));
-    inode->direct[logical] = 0;
+    if (logical < DIRECT) {
+        inode->direct[logical] = 0;
+    } else {
+        unsigned index = (logical - DIRECT) / POINTERS;
+        unsigned slot = (logical - DIRECT) % POINTERS;
+        unsigned table = inode->indirect[index];
+        union cached_block *block;
+        CHECK(data_get(table, &block));
+        block->pointers[slot] = 0;
+        if (slot == 0) {
+            inode->indirect[index] = 0;
+            data_drop(table);
+        } else {
+            fs.data_dirty[table - 1] = true;
+        }
+    }
     data_drop(physical);
     return 0;
 }
@@ -208,8 +251,8 @@ static unsigned block_count(const struct disk_inode *inode)
 
 static int resize_blocks(struct disk_inode *inode, unsigned before, unsigned after)
 {
-    if (after > DIRECT)
-        return -ENOSPC;
+    if (after > MAX_BLOCKS)
+        return -EFBIG;
     for (unsigned logical = before; logical < after; ++logical) {
         unsigned physical;
         int status = mapped_block(inode, logical, true, &physical);
@@ -339,7 +382,7 @@ static int dir_entry(struct disk_inode *directory, unsigned position, bool dirty
     return 0;
 }
 
-static int dir_find(unsigned parent, const char *name, unsigned *ino)
+static int dir_find(unsigned parent, const char *name, unsigned *position, unsigned *ino)
 {
     struct disk_inode *directory;
     CHECK(inode_get(parent, &directory));
@@ -349,6 +392,8 @@ static int dir_find(unsigned parent, const char *name, unsigned *ino)
         struct disk_dentry *entry;
         CHECK(dir_entry(directory, i, false, &entry));
         if (strncmp(entry->name, name, sizeof(entry->name)) == 0) {
+            if (position)
+                *position = i;
             *ino = entry->ino;
             return 0;
         }
@@ -381,7 +426,7 @@ static int lookup(const char *path, unsigned *ino, char *leaf)
             *ino = current;
             return 0;
         }
-        CHECK(dir_find(current, name, &current));
+        CHECK(dir_find(current, name, NULL, &current));
     }
     *ino = current;
     return leaf ? -EBUSY : 0;
@@ -418,12 +463,27 @@ static int dir_append(unsigned parent, const char *name, unsigned ino)
     return 0;
 }
 
+static int dir_remove(unsigned parent, unsigned position)
+{
+    struct disk_inode *directory = &fs.inodes[parent];
+    struct disk_dentry *entry, *last;
+    CHECK(dir_entry(directory, position, true, &entry));
+    CHECK(dir_entry(directory, directory->size - 1, true, &last));
+    unsigned before = block_count(directory);
+    *entry = *last;
+    memset(last, 0, sizeof(*last));
+    --directory->size;
+    CHECK(resize_blocks(directory, before, block_count(directory)));
+    modified(parent);
+    return 0;
+}
+
 static int create_node(const char *path, mode_t mode)
 {
     unsigned parent, existing;
     char name[MAX_NAME_LEN];
     CHECK(lookup(path, &parent, name));
-    int status = dir_find(parent, name, &existing);
+    int status = dir_find(parent, name, NULL, &existing);
     if (status != -ENOENT)
         return status == 0 ? -EEXIST : status;
     int ino = reserve(fs.inode_map, INODES);
@@ -470,7 +530,9 @@ int newfs_getattr(const char *path, struct stat *st)
     st->st_gid = inode->gid;
     st->st_size = S_ISDIR(inode->mode) ? inode->size * sizeof(struct disk_dentry) : inode->size;
     st->st_blksize = BLOCK;
-    st->st_blocks = 2 * block_count(inode);
+    unsigned blocks = block_count(inode);
+    unsigned indirect = blocks > DIRECT ? (blocks - DIRECT + POINTERS - 1) / POINTERS : 0;
+    st->st_blocks = 2 * (blocks + indirect);
     st->st_atime = inode->atime;
     st->st_mtime = inode->mtime;
     st->st_ctime = inode->ctime;
@@ -513,10 +575,281 @@ int newfs_utimens(const char *path, const struct timespec times[2])
     return 0;
 }
 
+static int regular_file(const char *path, unsigned *ino, struct disk_inode **inode)
+{
+    CHECK(path_inode(path, ino, inode));
+    return S_ISREG((*inode)->mode) ? 0 : -EISDIR;
+}
+
+static int file_transfer(struct disk_inode *inode, size_t offset, void *buffer,
+                         size_t count, bool write)
+{
+    char *cursor = buffer;
+    while (count) {
+        unsigned physical;
+        CHECK(mapped_block(inode, offset / BLOCK, false, &physical));
+        union cached_block *block;
+        CHECK(data_get(physical, &block));
+        size_t within = offset % BLOCK;
+        size_t part = BLOCK - within;
+        if (part > count)
+            part = count;
+        if (write) {
+            memcpy(block->bytes + within, cursor, part);
+            fs.data_dirty[physical - 1] = true;
+        } else {
+            memcpy(cursor, block->bytes + within, part);
+        }
+        offset += part;
+        cursor += part;
+        count -= part;
+    }
+    return 0;
+}
+
+int newfs_read(const char *path, char *buf, size_t size, off_t offset,
+                struct fuse_file_info *fi)
+{
+    (void)fi;
+    unsigned ino;
+    struct disk_inode *inode;
+    CHECK(regular_file(path, &ino, &inode));
+    if (offset < 0)
+        return -EINVAL;
+    if (offset >= inode->size)
+        return 0;
+    if (size > inode->size - (size_t)offset)
+        size = inode->size - (size_t)offset;
+    CHECK(file_transfer(inode, offset, buf, size, false));
+    return size;
+}
+
+int newfs_write(const char *path, const char *buf, size_t size, off_t offset,
+                 struct fuse_file_info *fi)
+{
+    (void)fi;
+    unsigned ino;
+    struct disk_inode *inode;
+    CHECK(regular_file(path, &ino, &inode));
+    if (offset < 0)
+        return -EINVAL;
+    if (!size)
+        return 0;
+    if (offset > MAX_FILE_SIZE || size > MAX_FILE_SIZE - (size_t)offset)
+        return -EFBIG;
+    unsigned before = block_count(inode);
+    size_t end = (size_t)offset + size;
+    unsigned after = end > inode->size ? (end + BLOCK - 1) / BLOCK : before;
+    CHECK(resize_blocks(inode, before, after));
+    int status = file_transfer(inode, offset, (void *)buf, size, true);
+    if (status < 0) {
+        resize_blocks(inode, after, before);
+        return status;
+    }
+    if (end > inode->size)
+        inode->size = end;
+    modified(ino);
+    return size;
+}
+
+int newfs_truncate(const char *path, off_t length)
+{
+    unsigned ino;
+    struct disk_inode *inode;
+    CHECK(regular_file(path, &ino, &inode));
+    if (length < 0)
+        return -EINVAL;
+    if (length > MAX_FILE_SIZE)
+        return -EFBIG;
+    if (length < inode->size && length % BLOCK) {
+        const char zero[BLOCK] = {0};
+        CHECK(file_transfer(inode, length, (void *)zero, BLOCK - length % BLOCK, true));
+    }
+    CHECK(resize_blocks(inode, block_count(inode), (length + BLOCK - 1) / BLOCK));
+    inode->size = length;
+    modified(ino);
+    return 0;
+}
+
+int newfs_open(const char *path, struct fuse_file_info *fi)
+{
+    (void)fi;
+    unsigned ino;
+    struct disk_inode *inode;
+    return regular_file(path, &ino, &inode);
+}
+
+int newfs_opendir(const char *path, struct fuse_file_info *fi)
+{
+    (void)fi;
+    unsigned ino;
+    struct disk_inode *inode;
+    CHECK(path_inode(path, &ino, &inode));
+    return S_ISDIR(inode->mode) ? 0 : -ENOTDIR;
+}
+
+static int newfs_chmod(const char *path, mode_t mode)
+{
+    unsigned ino;
+    struct disk_inode *inode;
+    CHECK(path_inode(path, &ino, &inode));
+    inode->mode = (inode->mode & S_IFMT) | (mode & 0777);
+    changed(ino);
+    return 0;
+}
+
+static int drop_link(unsigned ino)
+{
+    struct disk_inode *inode = &fs.inodes[ino];
+    if (inode->links > 1) {
+        --inode->links;
+        changed(ino);
+        return 0;
+    }
+    CHECK(resize_blocks(inode, block_count(inode), 0));
+    memset(inode, 0, sizeof(*inode));
+    mark(fs.inode_map, ino, false);
+    fs.ino_dirty[ino] = true;
+    return 0;
+}
+
+static int remove_node(const char *path, bool directory)
+{
+    unsigned parent, position, ino;
+    char name[MAX_NAME_LEN];
+    CHECK(lookup(path, &parent, name));
+    CHECK(dir_find(parent, name, &position, &ino));
+    struct disk_inode *inode;
+    CHECK(inode_get(ino, &inode));
+    if (directory != (bool)S_ISDIR(inode->mode))
+        return directory ? -ENOTDIR : -EISDIR;
+    if (directory && inode->size)
+        return -ENOTEMPTY;
+    CHECK(dir_remove(parent, position));
+    return drop_link(ino);
+}
+
+int newfs_unlink(const char *path)
+{
+    return remove_node(path, false);
+}
+
+int newfs_rmdir(const char *path)
+{
+    return remove_node(path, true);
+}
+
+int newfs_link(const char *source, const char *target)
+{
+    unsigned ino, parent, existing;
+    struct disk_inode *inode;
+    CHECK(path_inode(source, &ino, &inode));
+    if (S_ISDIR(inode->mode))
+        return -EPERM;
+    char name[MAX_NAME_LEN];
+    CHECK(lookup(target, &parent, name));
+    int status = dir_find(parent, name, NULL, &existing);
+    if (status != -ENOENT)
+        return status == 0 ? -EEXIST : status;
+    CHECK(dir_append(parent, name, ino));
+    ++inode->links;
+    changed(ino);
+    return 0;
+}
+
+/* Replace an existing directory entry with a hard link in one callback. */
+int newfs_replace_link(const char *source, const char *target)
+{
+    unsigned ino, parent, old_ino, position;
+    struct disk_inode *inode, *old;
+    char name[MAX_NAME_LEN];
+    CHECK(regular_file(source, &ino, &inode));
+    CHECK(lookup(target, &parent, name));
+    CHECK(dir_find(parent, name, &position, &old_ino));
+    CHECK(inode_get(old_ino, &old));
+    if (!S_ISREG(old->mode))
+        return -EISDIR;
+    if (old_ino == ino)
+        return 0;
+    struct disk_dentry *entry;
+    CHECK(dir_entry(&fs.inodes[parent], position, true, &entry));
+    entry->ino = ino;
+    ++inode->links;
+    changed(ino);
+    modified(parent);
+    return drop_link(old_ino);
+}
+
+int newfs_rename(const char *from, const char *to)
+{
+    unsigned parent, target_parent, position, target_pos, ino, target;
+    char name[MAX_NAME_LEN], target_name[MAX_NAME_LEN];
+    CHECK(lookup(from, &parent, name));
+    CHECK(lookup(to, &target_parent, target_name));
+    CHECK(dir_find(parent, name, &position, &ino));
+    struct disk_inode *inode;
+    CHECK(inode_get(ino, &inode));
+    bool directory = S_ISDIR(inode->mode);
+    if (directory) {
+        unsigned ancestor = target_parent;
+        while (ancestor != ROOT) {
+            if (ancestor == ino)
+                return -EINVAL;
+            struct disk_inode *entry;
+            CHECK(inode_get(ancestor, &entry));
+            ancestor = entry->parent;
+        }
+    }
+    int status = dir_find(target_parent, target_name, &target_pos, &target);
+    if (status == 0) {
+        if (target == ino)
+            return 0;
+        struct disk_inode *old;
+        CHECK(inode_get(target, &old));
+        if (directory != (bool)S_ISDIR(old->mode))
+            return directory ? -ENOTDIR : -EISDIR;
+        if (directory && old->size)
+            return -ENOTEMPTY;
+        struct disk_dentry *entry;
+        CHECK(dir_entry(&fs.inodes[target_parent], target_pos, true, &entry));
+        entry->ino = ino;
+        CHECK(drop_link(target));
+    } else if (status != -ENOENT) {
+        return status;
+    } else if (parent == target_parent) {
+        struct disk_dentry *entry;
+        CHECK(dir_entry(&fs.inodes[parent], position, true, &entry));
+        strcpy(entry->name, target_name);
+        modified(parent);
+        changed(ino);
+        return 0;
+    } else {
+        CHECK(dir_append(target_parent, target_name, ino));
+    }
+    CHECK(dir_remove(parent, position));
+    modified(target_parent);
+    if (directory)
+        inode->parent = target_parent;
+    changed(ino);
+    return 0;
+}
+
+static int newfs_fsync(const char *path, int datasync, struct fuse_file_info *fi)
+{
+    (void)path;
+    (void)datasync;
+    (void)fi;
+    return flush_image();
+}
+
 static struct fuse_operations operations = {
     .init = newfs_init, .destroy = newfs_destroy,
     .mkdir = newfs_mkdir, .mknod = newfs_mknod, .getattr = newfs_getattr,
     .readdir = newfs_readdir, .utimens = newfs_utimens,
+    .open = newfs_open, .opendir = newfs_opendir,
+    .read = newfs_read, .write = newfs_write, .truncate = newfs_truncate,
+    .unlink = newfs_unlink, .rmdir = newfs_rmdir, .link = newfs_link,
+    .rename = newfs_rename, .chmod = newfs_chmod, .fsync = newfs_fsync,
 };
 
 struct options { char *device; };
@@ -536,6 +869,8 @@ int main(int argc, char **argv)
         status = fuse_opt_add_arg(&args, "-s");
     if (status == 0)
         status = fuse_opt_add_arg(&args, "-ouse_ino,default_permissions");
+    if (status == 0)
+        status = bonus_register(&operations);
     if (status == 0)
         status = mount_image(opt.device);
     if (status < 0) {

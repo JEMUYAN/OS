@@ -11,10 +11,16 @@ set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMake" ${CMAKE_MODULE_PATH})
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
 
 find_package(FUSE REQUIRED)
-include_directories(${FUSE_INCLUDE_DIR} ./include)
-add_executable(newfs src/newfs.c)
+include_directories(${FUSE_INCLUDE_DIR} ./include ./bonus/include)
+aux_source_directory(./src DIR_SRCS)
+add_executable(newfs ${DIR_SRCS}
+    bonus/src/bonus.c
+    bonus/src/path.c
+    bonus/src/checkpoint_support.c
+    bonus/src/vector_support.c)
 target_compile_features(newfs PRIVATE c_std_11)
 message("FUSE_INCLUDE_DIR ${FUSE_INCLUDE_DIR}")
 message("FUSE_LIBRARIES ${FUSE_LIBRARIES}")
+message("DIR_SRCS ${DIR_SRCS}")
 message("!!!!!**CMAKE_GENERATOR** ${CMAKE_GENERATOR}")
-target_link_libraries(newfs ${FUSE_LIBRARIES} $ENV{HOME}/lib/libddriver.a)
+target_link_libraries(newfs ${FUSE_LIBRARIES} $ENV{HOME}/lib/libddriver.a m)
