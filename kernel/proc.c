@@ -20,6 +20,7 @@ static void wakeup1(struct proc *chan);
 static void freeproc(struct proc *p);
 
 extern char trampoline[];  // trampoline.S
+extern pagetable_t kernel_pagetable;
 
 // initialize the proc table at boot time.
 void procinit(void) {
@@ -37,6 +38,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;
   }
   kvminithart();
 }
@@ -111,6 +113,15 @@ found:
     return 0;
   }
 
+  p->k_pagetable = proc_kpagetable();
+  if (p->k_pagetable == 0 ||
+      mappages(p->k_pagetable, p->kstack, PGSIZE,
+               p->kstack_pa, PTE_R | PTE_W) < 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -124,6 +135,8 @@ found:
 // including user pages.
 // p->lock must be held.
 static void freeproc(struct proc *p) {
+  if (p->k_pagetable) free_kpagetable(p->k_pagetable);
+  p->k_pagetable = 0;
   if (p->trapframe) kfree((void *)p->trapframe);
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
@@ -192,6 +205,8 @@ void userinit(void) {
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  if (sync_pagetable(p->pagetable, p->k_pagetable, 0, 0, p->sz) < 0)
+    panic("userinit sync");
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -212,6 +227,7 @@ int growproc(int n) {
   struct proc *p = myproc();
 
   sz = p->sz;
+  if (n > 0 && (n > PLIC || sz >= PLIC - n)) return -1;
   if (n > 0) {
     if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
@@ -219,7 +235,10 @@ int growproc(int n) {
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
+  uint oldsz = p->sz;
   p->sz = sz;
+  if (sync_pagetable(p->pagetable, p->k_pagetable, sz < oldsz ? sz : oldsz, oldsz, sz) < 0)
+    panic("growproc sync");
   return 0;
 }
 
@@ -242,6 +261,11 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+  if (sync_pagetable(np->pagetable, np->k_pagetable, 0, 0, np->sz) < 0) {
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
 
   np->parent = p;
 
@@ -430,7 +454,12 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        w_satp(MAKE_SATP(p->k_pagetable));
+        sfence_vma();
         swtch(&c->context, &p->context);
+
+        w_satp(MAKE_SATP(kernel_pagetable));
+        sfence_vma();
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.

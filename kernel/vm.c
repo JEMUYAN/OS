@@ -5,6 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h"
+#include "proc.h"
 
 /*
  * the kernel's page table.
@@ -43,6 +45,76 @@ void kvminit() {
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
   kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+}
+
+// Build the mappings needed while a process runs in the kernel.
+pagetable_t proc_kpagetable(void) {
+  pagetable_t pt = uvmcreate();
+  if (pt == 0) return 0;
+  if (mappages(pt, UART0, PGSIZE, UART0, PTE_R | PTE_W) < 0 ||
+      mappages(pt, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W) < 0 ||
+      mappages(pt, PLIC, 0x400000, PLIC, PTE_R | PTE_W) < 0 ||
+      mappages(pt, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X) < 0 ||
+      mappages(pt, (uint64)etext, PHYSTOP - (uint64)etext,
+               (uint64)etext, PTE_R | PTE_W) < 0 ||
+      mappages(pt, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) < 0) {
+    free_kpagetable(pt);
+    return 0;
+  }
+  return pt;
+}
+
+// Release page-table pages, leaving all mapped physical pages alone.
+void free_kpagetable(pagetable_t pt) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pt[i];
+    if ((pte & PTE_V) && !(pte & (PTE_R | PTE_W | PTE_X)))
+      free_kpagetable((pagetable_t)PTE2PA(pte));
+  }
+  kfree((void *)pt);
+}
+
+static void vmprintwalk(pagetable_t pt, int level, uint64 prefix) {
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pt[i];
+    if (!(pte & PTE_V)) continue;
+    uint64 va = prefix | ((uint64)i << (12 + 9 * level));
+    for (int depth = 0; depth < 2 - level; depth++)
+      printf("||   ");
+    printf("||idx: %d: ", i);
+    if (pte & (PTE_R | PTE_W | PTE_X)) printf("va: %p -> ", va);
+    printf("pa: %p, flags: %s%s%s%s\n", PTE2PA(pte),
+           (pte & PTE_R) ? "r" : "-", (pte & PTE_W) ? "w" : "-",
+           (pte & PTE_X) ? "x" : "-", (pte & PTE_U) ? "u" : "-");
+    if (!(pte & (PTE_R | PTE_W | PTE_X)) && level > 0)
+      vmprintwalk((pagetable_t)PTE2PA(pte), level - 1, va);
+  }
+}
+
+void vmprint(pagetable_t pt) {
+  printf("page table %p\n", pt);
+  vmprintwalk(pt, 2, 0);
+}
+
+pte_t *walk(pagetable_t, uint64, int);
+// Mirror user leaf mappings without sharing page-table pages or physical ownership.
+// The private kernel table uses supervisor mappings, while the user table keeps U.
+int sync_pagetable(pagetable_t user, pagetable_t kernel, uint64 start, uint64 oldsz, uint64 newsz) {
+  if (newsz >= PLIC) return -1;
+  uint64 limit = PGROUNDUP(oldsz > newsz ? oldsz : newsz);
+  for (uint64 va = PGROUNDDOWN(start); va < limit; va += PGSIZE) {
+    pte_t *upte = va < newsz ? walk(user, va, 0) : 0;
+    pte_t *kpte = walk(kernel, va, 0);
+    if (upte && (*upte & (PTE_V | PTE_U)) == (PTE_V | PTE_U)) {
+      if (kpte == 0) kpte = walk(kernel, va, 1);
+      if (kpte == 0) return -1;
+      *kpte = *upte & ~PTE_U;
+    } else if (kpte) {
+      *kpte = 0;
+    }
+  }
+  sfence_vma();
+  return 0;
 }
 
 // Switch h/w page table register to the kernel's page table,
@@ -316,6 +388,14 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
+  struct proc *p = myproc();
+  if (p && pagetable == p->pagetable && len && srcva < p->sz &&
+      len < p->sz - srcva) {
+    uint64 va = PGROUNDDOWN(srcva);
+    for (; va < srcva + len; va += PGSIZE)
+      if (walkaddr(pagetable, va) == 0) return -1;
+    return copyin_new(pagetable, dst, srcva, len);
+  }
   uint64 n, va0, pa0;
 
   while (len > 0) {
@@ -338,6 +418,17 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
+  struct proc *p = myproc();
+  if (p && pagetable == p->pagetable && srcva < p->sz && max > 0) {
+    // Locate the terminator through checked user mappings first. This also
+    // avoids a direct read across a guard page when max is oversized.
+    for (uint64 i = 0; i < max && srcva + i < p->sz && srcva + i >= srcva; i++) {
+      uint64 pa = walkaddr(pagetable, srcva + i);
+      if (pa == 0) break;
+      if (*(char *)(pa + ((srcva + i) % PGSIZE)) == 0)
+        return copyinstr_new(pagetable, dst, srcva, i + 1);
+    }
+  }
   uint64 n, va0, pa0;
   int got_null = 0;
 

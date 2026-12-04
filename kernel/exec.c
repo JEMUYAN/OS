@@ -38,7 +38,7 @@ int exec(char *path, char **argv) {
     if (readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
     if (ph.type != ELF_PROG_LOAD) continue;
     if (ph.memsz < ph.filesz) goto bad;
-    if (ph.vaddr + ph.memsz < ph.vaddr) goto bad;
+    if (ph.vaddr + ph.memsz < ph.vaddr || ph.vaddr + ph.memsz >= PLIC) goto bad;
     uint64 sz1;
     if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz)) == 0) goto bad;
     sz = sz1;
@@ -58,6 +58,7 @@ int exec(char *path, char **argv) {
   uint64 sz1;
   if ((sz1 = uvmalloc(pagetable, sz, sz + 2 * PGSIZE)) == 0) goto bad;
   sz = sz1;
+  if (sz >= PLIC) goto bad;
   uvmclear(pagetable, sz - 2 * PGSIZE);
   sp = sz;
   stackbase = sp - PGSIZE;
@@ -95,8 +96,11 @@ int exec(char *path, char **argv) {
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp;          // initial stack pointer
+  if (sync_pagetable(p->pagetable, p->k_pagetable, 0, oldsz, sz) < 0)
+    panic("exec sync");
   proc_freepagetable(oldpagetable, oldsz);
 
+  if (p->pid == 1) vmprint(p->pagetable);
   return argc;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
